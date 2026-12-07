@@ -154,6 +154,13 @@ def test_download_photos_copies_only_what_is_missing(tmp_path, monkeypatch, caps
     assert download_photos(out) == 0 and "0 copiadas, 2 já existiam" in capsys.readouterr().out
 
 
+def test_download_photos_creates_folder_when_bucket_is_empty(tmp_path, monkeypatch):
+    # O backup roda "tar -C <pasta>" logo depois: a pasta precisa existir mesmo sem nenhuma foto.
+    monkeypatch.setattr(storage_module, "get_storage", lambda: LocalStorage(tmp_path / "vazio"))
+    out = tmp_path / "copia"
+    assert download_photos(out) == 0 and out.is_dir() and not any(out.iterdir())
+
+
 def test_local_storage_refuses_keys_outside_its_folder(tmp_path):
     s = LocalStorage(tmp_path / "fotos")
     with pytest.raises(FileNotFoundError):

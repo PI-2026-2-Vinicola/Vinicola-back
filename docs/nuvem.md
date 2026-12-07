@@ -198,14 +198,20 @@ Desenvolvimento e produção usam o mesmo código e mudam só as variáveis. Os 
   - o plano gratuito do Supabase não garante cópias restauráveis, então o workflow `backup.yml` faz backups fora do provedor;
   - todo dia faz `pg_dump` com o usuário somente leitura `oasis_backup`; aos domingos copia todas as fotos;
   - os arquivos são **criptografados com GPG (AES-256)** antes de virar artefato do GitHub, guardado por 30 dias. O repositório é público e qualquer pessoa logada no GitHub pode baixar artefatos, mas sem a senha eles não servem para nada.
+- **Verificação em toda execução:** o backup só é considerado bom depois de provado.
+  - o dump é **restaurado num PostgreSQL 17 vazio** dentro do próprio workflow, e as linhas de cada tabela são comparadas com as do banco de origem, contadas antes e depois do dump (`deploy/contagem-tabelas.sh` e `deploy/compara-contagens.sh`);
+  - os arquivos criptografados são **decifrados de volta** e comparados com os originais (SHA-256); o pacote de fotos é lido de volta e o número de arquivos é comparado com o do bucket;
+  - o artefato inclui `SHA256SUMS` e `oasis-verificacao-*.txt` com as contagens; o resumo da execução no GitHub mostra a mesma tabela;
+  - segredo ausente (inclusive os `OASIS_BACKUP_S3_*` nos dias de fotos), restauração com erro ou contagem divergente fazem a execução **falhar**, e o GitHub avisa por e-mail.
+- **Segredos do ambiente `backup`** (Settings → Environments → backup): `OASIS_BACKUP_DATABASE_URL` (papel `oasis_backup`), `OASIS_BACKUP_PASSPHRASE`, `OASIS_BACKUP_S3_ENDPOINT_URL`, `OASIS_BACKUP_S3_REGION`, `OASIS_BACKUP_S3_ACCESS_KEY_ID` e `OASIS_BACKUP_S3_SECRET_ACCESS_KEY`. Um repositório que rode este workflow sem eles falha na etapa "Confere os segredos", com o nome do que falta.
 - **Restauração:**
   ```bash
+  sha256sum -c SHA256SUMS                                            # integridade dos arquivos baixados
   gpg --decrypt oasis-banco-AAAAMMDD-HHMM.dump.gpg > banco.dump     # pede OASIS_BACKUP_PASSPHRASE
-  pg_restore --no-owner --no-privileges -d "<URL de um banco vazio>" banco.dump
-  # o único aviso esperado é "schema public already exists"
+  pg_restore --clean --if-exists --no-owner --no-privileges -d "<URL de um banco vazio>" banco.dump
   gpg --decrypt oasis-fotos-AAAAMMDD-HHMM.tar.gz.gpg | tar -xz -C fotos/
   ```
-  Esse caminho foi testado: backup com o papel somente leitura, criptografia, descriptografia e restauração com todos os registros.
+  Esse caminho foi testado: backup com o papel somente leitura, criptografia, descriptografia e restauração com todos os registros (em 07/12/2026, o backup de 06/12 restaurado num PostgreSQL 17 vazio conferiu com a produção: 1 organização, 1 usuário, 6 variedades, 44 registros de auditoria).
 - Para copiar as fotos à mão, rode `python -m app.cli baixar-fotos --out backups/fotos` com as variáveis `S3_*`.
 
 ## 8. Segredos e menor privilégio

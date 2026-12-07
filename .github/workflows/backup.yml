@@ -2,6 +2,12 @@
 #
 # Todo dia: pg_dump do banco com o usuário somente leitura oasis_backup.
 # Aos domingos (ou ao rodar à mão): cópia de todas as fotos do bucket.
+# Cada execução PROVA que o backup é utilizável:
+#   - o dump é restaurado num PostgreSQL vazio e a contagem de linhas de cada tabela é comparada com a
+#     do banco de origem (medida antes e depois do dump);
+#   - os arquivos criptografados são decifrados de volta e comparados byte a byte (SHA-256) com os originais;
+#   - o pacote de fotos é listado e o número de arquivos é comparado com o do bucket.
+# Qualquer divergência, segredo ausente ou erro faz a execução FALHAR (e o GitHub avisa por e-mail).
 # Os arquivos são criptografados (GPG, AES-256) antes de virar artefato: o repositório é público e
 # qualquer pessoa logada no GitHub pode baixar artefatos. Sem a senha, o arquivo não serve para nada.
 # Como restaurar: docs/nuvem.md, seção "Backups".
@@ -27,16 +33,48 @@ jobs:
     environment: backup
     env:
       OASIS_BACKUP_PASSPHRASE: ${{ secrets.OASIS_BACKUP_PASSPHRASE }}
+      # PostgreSQL descartável, só para o teste de restauração (sem dados reais fora desta execução)
+      RESTORE_URL: postgresql://postgres@localhost:5432/restauracao
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: restauracao
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
+
+      - name: Define se copia as fotos (domingos ou execução manual)
+        id: quando
+        run: |
+          if [ "$(date -u +%u)" = 7 ] || [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            echo "fotos=sim" >> "$GITHUB_OUTPUT"
+          else
+            echo "fotos=nao" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Confere os segredos
         env:
           OASIS_BACKUP_DATABASE_URL: ${{ secrets.OASIS_BACKUP_DATABASE_URL }}
+          OASIS_BACKUP_S3_ENDPOINT_URL: ${{ secrets.OASIS_BACKUP_S3_ENDPOINT_URL }}
+          OASIS_BACKUP_S3_REGION: ${{ secrets.OASIS_BACKUP_S3_REGION }}
+          OASIS_BACKUP_S3_ACCESS_KEY_ID: ${{ secrets.OASIS_BACKUP_S3_ACCESS_KEY_ID }}
+          OASIS_BACKUP_S3_SECRET_ACCESS_KEY: ${{ secrets.OASIS_BACKUP_S3_SECRET_ACCESS_KEY }}
+          FOTOS: ${{ steps.quando.outputs.fotos }}
         run: |
-          for name in OASIS_BACKUP_DATABASE_URL OASIS_BACKUP_PASSPHRASE; do
-            if [ -z "${!name}" ]; then echo "::error::Defina o secret $name no ambiente backup (docs/nuvem.md)."; exit 1; fi
+          required="OASIS_BACKUP_DATABASE_URL OASIS_BACKUP_PASSPHRASE"
+          if [ "$FOTOS" = sim ]; then
+            required="$required OASIS_BACKUP_S3_ENDPOINT_URL OASIS_BACKUP_S3_REGION OASIS_BACKUP_S3_ACCESS_KEY_ID OASIS_BACKUP_S3_SECRET_ACCESS_KEY"
+          fi
+          missing=0
+          for name in $required; do
+            if [ -z "${!name}" ]; then echo "::error::Defina o secret $name no ambiente backup (Settings → Environments → backup; docs/nuvem.md)."; missing=1; fi
           done
+          exit $missing
 
       - name: Instala o cliente mais recente do PostgreSQL
         run: |
@@ -46,28 +84,44 @@ jobs:
           sudo apt-get install -y -qq postgresql-client
           pg_dump --version
 
-      - name: Exporta o banco (pg_dump) e criptografa
+      - name: Exporta o banco (pg_dump)
         env:
           OASIS_BACKUP_DATABASE_URL: ${{ secrets.OASIS_BACKUP_DATABASE_URL }}
         run: |
           umask 077
-          mkdir -p saida
-          stamp=$(date -u +%Y%m%d-%H%M)
+          mkdir -p saida verificacao
+          echo "STAMP=$(date -u +%Y%m%d-%H%M)" >> "$GITHUB_ENV"
+          deploy/contagem-tabelas.sh "$OASIS_BACKUP_DATABASE_URL" > verificacao/origem-antes.txt
           pg_dump "$OASIS_BACKUP_DATABASE_URL" --schema=public --format=custom --no-owner --no-privileges --file banco.dump
+          deploy/contagem-tabelas.sh "$OASIS_BACKUP_DATABASE_URL" > verificacao/origem-depois.txt
           pg_restore --list banco.dump | grep -c "TABLE DATA" | xargs echo "Tabelas com dados no dump:"
+
+      - name: Testa a restauração num banco vazio
+        run: |
+          pg_restore --dbname "$RESTORE_URL" --clean --if-exists --no-owner --no-privileges --exit-on-error banco.dump
+          deploy/contagem-tabelas.sh "$RESTORE_URL" > verificacao/restaurado.txt
+          deploy/compara-contagens.sh verificacao/origem-antes.txt verificacao/origem-depois.txt verificacao/restaurado.txt
+
+      - name: Criptografa o banco e confere a descriptografia
+        run: |
+          umask 077
           printf '%s' "$OASIS_BACKUP_PASSPHRASE" > senha.txt
-          gpg --batch --yes --pinentry-mode loopback --passphrase-file senha.txt \
-            --symmetric --cipher-algo AES256 --output "saida/oasis-banco-$stamp.dump.gpg" banco.dump
-          rm -f banco.dump senha.txt
-          ls -l saida
+          out="saida/oasis-banco-$STAMP.dump.gpg"
+          gpg --batch --yes --pinentry-mode loopback --passphrase-file senha.txt --symmetric --cipher-algo AES256 --output "$out" banco.dump
+          gpg --batch --quiet --pinentry-mode loopback --passphrase-file senha.txt --decrypt "$out" | sha256sum | cut -d' ' -f1 > volta.sha
+          sha256sum banco.dump | cut -d' ' -f1 > original.sha
+          cmp original.sha volta.sha && echo "Descriptografia conferida: idêntica ao dump original."
+          rm -f banco.dump senha.txt volta.sha original.sha
 
       - uses: actions/setup-python@v5
+        if: steps.quando.outputs.fotos == 'sim'
         with:
           python-version: "3.11"
           cache: pip
           cache-dependency-path: requirements.txt
 
-      - name: Copia as fotos do bucket (domingos ou execução manual) e criptografa
+      - name: Copia as fotos do bucket, confere e criptografa
+        if: steps.quando.outputs.fotos == 'sim'
         env:
           STORAGE_BACKEND: s3
           S3_ENDPOINT_URL: ${{ secrets.OASIS_BACKUP_S3_ENDPOINT_URL }}
@@ -76,22 +130,35 @@ jobs:
           S3_ACCESS_KEY_ID: ${{ secrets.OASIS_BACKUP_S3_ACCESS_KEY_ID }}
           S3_SECRET_ACCESS_KEY: ${{ secrets.OASIS_BACKUP_S3_SECRET_ACCESS_KEY }}
         run: |
-          if [ "$(date -u +%u)" != 7 ] && [ "$GITHUB_EVENT_NAME" != workflow_dispatch ]; then
-            echo "Fotos: cópia só aos domingos."; exit 0
-          fi
-          if [ -z "$S3_ACCESS_KEY_ID" ]; then
-            echo "::warning::Secrets OASIS_BACKUP_S3_* não definidos: fotos sem backup nesta execução."; exit 0
-          fi
           umask 077
           pip install -q -r requirements.txt
           python -m app.cli baixar-fotos --out fotos
-          stamp=$(date -u +%Y%m%d-%H%M)
+          no_bucket=$(python -c "from app.services.storage import get_storage; print(sum(1 for _ in get_storage().list()))")
           tar -czf fotos.tar.gz -C fotos .
+          no_pacote=$(tar -tzf fotos.tar.gz | grep -vc '/$' || true)
+          echo "Fotos no bucket: $no_bucket · no pacote: $no_pacote" | tee verificacao/fotos.txt
+          if [ "$no_bucket" != "$no_pacote" ]; then echo "::error::O pacote de fotos não tem todos os arquivos do bucket."; exit 1; fi
           printf '%s' "$OASIS_BACKUP_PASSPHRASE" > senha.txt
-          gpg --batch --yes --pinentry-mode loopback --passphrase-file senha.txt \
-            --symmetric --cipher-algo AES256 --output "saida/oasis-fotos-$stamp.tar.gz.gpg" fotos.tar.gz
+          out="saida/oasis-fotos-$STAMP.tar.gz.gpg"
+          gpg --batch --yes --pinentry-mode loopback --passphrase-file senha.txt --symmetric --cipher-algo AES256 --output "$out" fotos.tar.gz
+          gpg --batch --quiet --pinentry-mode loopback --passphrase-file senha.txt --decrypt "$out" | tar -tz > /dev/null
+          echo "Pacote de fotos decifrado e lido de volta sem erro."
           rm -rf fotos fotos.tar.gz senha.txt
+
+      - name: Registra a verificação e as somas SHA-256
+        run: |
+          cp verificacao/restaurado.txt "saida/oasis-verificacao-$STAMP.txt"
+          [ -f verificacao/fotos.txt ] && cat verificacao/fotos.txt >> "saida/oasis-verificacao-$STAMP.txt"
+          (cd saida && sha256sum ./*.gpg > SHA256SUMS)
           ls -l saida
+          {
+            echo "### Backup $STAMP"
+            echo "Restauração testada num PostgreSQL vazio; linhas por tabela:"
+            echo '```'
+            cat verificacao/restaurado.txt
+            echo '```'
+            [ -f verificacao/fotos.txt ] && cat verificacao/fotos.txt
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Guarda os arquivos criptografados por 30 dias
         uses: actions/upload-artifact@v4
