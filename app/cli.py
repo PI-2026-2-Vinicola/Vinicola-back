@@ -105,6 +105,8 @@ def download_photos(out: Path) -> int:
     from .services.storage import StorageError, get_storage
 
     storage = get_storage()
+    # Cria a pasta mesmo sem fotos: o backup empacota a pasta logo depois (tar -C) e falharia se ela não existisse.
+    out.mkdir(parents=True, exist_ok=True)
     copied = skipped = 0
     try:
         for key, size in storage.list():
