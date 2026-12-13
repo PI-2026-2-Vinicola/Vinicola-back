@@ -17,6 +17,11 @@ on:
   schedule:
     - cron: "17 6 * * *" # 03:17 em Recife
   workflow_dispatch:
+    inputs:
+      fotos:
+        description: "Copiar também as fotos do bucket (desmarque para testar o caminho dos dias comuns)"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -50,8 +55,12 @@ jobs:
 
       - name: Define se copia as fotos (domingos ou execução manual)
         id: quando
+        env:
+          FOTOS_MANUAL: ${{ inputs.fotos }}
         run: |
-          if [ "$(date -u +%u)" = 7 ] || [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            if [ "$FOTOS_MANUAL" = true ]; then echo "fotos=sim" >> "$GITHUB_OUTPUT"; else echo "fotos=nao" >> "$GITHUB_OUTPUT"; fi
+          elif [ "$(date -u +%u)" = 7 ]; then
             echo "fotos=sim" >> "$GITHUB_OUTPUT"
           else
             echo "fotos=nao" >> "$GITHUB_OUTPUT"
@@ -148,7 +157,8 @@ jobs:
       - name: Registra a verificação e as somas SHA-256
         run: |
           cp verificacao/restaurado.txt "saida/oasis-verificacao-$STAMP.txt"
-          [ -f verificacao/fotos.txt ] && cat verificacao/fotos.txt >> "saida/oasis-verificacao-$STAMP.txt"
+          # Nos dias sem fotos o arquivo não existe: usar "if", e não "[ -f ] &&", que devolveria erro e encerraria a etapa.
+          if [ -f verificacao/fotos.txt ]; then cat verificacao/fotos.txt >> "saida/oasis-verificacao-$STAMP.txt"; fi
           (cd saida && sha256sum ./*.gpg > SHA256SUMS)
           ls -l saida
           {
@@ -157,7 +167,7 @@ jobs:
             echo '```'
             cat verificacao/restaurado.txt
             echo '```'
-            [ -f verificacao/fotos.txt ] && cat verificacao/fotos.txt
+            if [ -f verificacao/fotos.txt ]; then cat verificacao/fotos.txt; else echo "Fotos: copiadas só aos domingos ou em execução manual."; fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Guarda os arquivos criptografados por 30 dias
